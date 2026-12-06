@@ -8,10 +8,13 @@ package rnet
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -118,18 +121,53 @@ func (au *AuthHandle) notok() tx.ReqConditionFunc {
 		if len(au.usr) == 0 && len(au.pwd) == 0 {
 			return false // no auth; do not handle
 		}
-		u, p, ok := req.BasicAuth()
-		return !ok || u != au.usr || p != au.pwd // handle if match
+		// a client sends its credentials for a proxy in Proxy-Authorization (rfc 9110
+		// section 11.7.2); Authorization is meant for the origin and is only kept
+		// here for clients that were already using it.
+		u, p, ok := proxyBasicAuth(req)
+		if !ok {
+			u, p, ok = req.BasicAuth()
+		}
+		usrok := subtle.ConstantTimeCompare([]byte(u), []byte(au.usr)) == 1
+		pwdok := subtle.ConstantTimeCompare([]byte(p), []byte(au.pwd)) == 1
+		if ok && usrok && pwdok {
+			return false // credentials match; do not handle
+		}
+		log.W("svchttp: proxy credentials refused for %s; sent? %t", req.Host, ok)
+		return true
 	}
 }
 
+// proxyBasicAuth returns the basic credentials of the Proxy-Authorization header.
+func proxyBasicAuth(req *http.Request) (usr, pwd string, ok bool) {
+	const prefix = "Basic "
+	h := req.Header.Get("Proxy-Authorization")
+	if len(h) < len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		return
+	}
+	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len(prefix):]))
+	if err != nil {
+		return
+	}
+	return strings.Cut(string(b), ":")
+}
+
 func (au *AuthHandle) denyConnect(host string, ctx *tx.ProxyCtx) (*tx.ConnectAction, string) {
-	act := &tx.ConnectAction{Action: tx.ConnectProxyAuthHijack, TLSConfig: tx.TLSConfigFromCA(&tx.GoproxyCa)}
+	// goproxy writes the 407 status line and then calls Hijack, which must not be nil
+	act := &tx.ConnectAction{Action: tx.ConnectProxyAuthHijack, Hijack: au.challenge}
 	return act, host // "host" is unused when action is ConnectProxyAuthHijack
 }
 
+// challenge ends the 407 answer goproxy began: it names the scheme and closes.
+func (au *AuthHandle) challenge(_ *http.Request, client net.Conn, _ *tx.ProxyCtx) {
+	_, _ = client.Write([]byte("Proxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	clos(client)
+}
+
 func (au *AuthHandle) denyRequest(req *http.Request, ctx *tx.ProxyCtx) (*http.Request, *http.Response) {
-	return req, tx.NewResponse(req, tx.ContentTypeText, http.StatusUnauthorized, "Unauthorized")
+	res := tx.NewResponse(req, tx.ContentTypeText, http.StatusProxyAuthRequired, "Proxy Authentication Required")
+	res.Header.Set("Proxy-Authenticate", "Basic realm=\"proxy\"")
+	return req, res
 }
 
 // using ctx.UserData to store summary
