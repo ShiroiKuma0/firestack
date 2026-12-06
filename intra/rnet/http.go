@@ -160,9 +160,22 @@ func (au *AuthHandle) notok() tx.ReqConditionFunc {
 			req = ctx.Req
 		}
 		username, password, ok := parseProxyBasicAuth(req)
-		return !ok ||
+		if !ok && req != nil {
+			// kojiki: Authorization is meant for the origin; kept for clients that
+			// sent the proxy's credentials there before Proxy-Authorization was read.
+			username, password, ok = req.BasicAuth()
+		}
+		refused := !ok ||
 			subtle.ConstantTimeCompare([]byte(username), []byte(au.usr)) != 1 ||
 			subtle.ConstantTimeCompare([]byte(password), []byte(au.pwd)) != 1
+		if refused {
+			host := ""
+			if req != nil {
+				host = req.Host
+			}
+			log.W("svchttp: proxy credentials refused for %s; sent? %t", host, ok)
+		}
+		return refused
 	}
 }
 
