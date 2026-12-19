@@ -192,7 +192,7 @@ type Gateway interface {
 	Translating() bool
 	// Query using t1 as primary transport and t2 as secondary and preset as pre-determined ip answers
 	// network is the primary transport's proxy routing; snetwork is for the secondary transport.
-	q(t1, t2 Transport, preset []netip.Addr, origin, network, snetwork, uid string, q *dns.Msg, s *x.DNSSummary) (og *dns.Msg, algd *dns.Msg, err error)
+	q(t1, t2 Transport, preset []netip.Addr, origin, network, snetwork, uid string, noalg bool, q *dns.Msg, s *x.DNSSummary) (og *dns.Msg, algd *dns.Msg, err error)
 	// onStopped is called when a transport tid is stopped. Gateway invalidates its local caches, if any.
 	onStopped(tid string)
 	// S reveals internal state for debugging
@@ -1115,6 +1115,9 @@ type dnsgateway struct {
 	rdns  RdnsResolver     // local and remote rdns blocks
 	dns64 NatPt            // dns64/nat64
 	chash bool             // use consistent hashing to generate alg ips
+	// real ips handed out unmodified while mod was on (DNSOpts.NOALG); a flow to
+	// one of them is translated by t.ptr, as every flow is when mod is off.
+	direct map[netip.Addr]struct{}
 
 	// fields below are mutable
 
@@ -1135,6 +1138,7 @@ func NewDNSGateway(pctx context.Context, fakeaddrs []netip.AddrPort, outer RdnsR
 		alg:    alg,
 		nat:    nat,
 		ptr:    ptr,
+		direct: make(map[netip.Addr]struct{}),
 		fake:   fakeaddrs,
 		rdns:   outer,
 		dns64:  dns64,
@@ -1148,6 +1152,13 @@ func NewDNSGateway(pctx context.Context, fakeaddrs []netip.AddrPort, outer RdnsR
 	context.AfterFunc(pctx, t.stop)
 	log.I("alg: setup done")
 	return
+}
+
+// isDirectLocked reports whether ip is a real ip this gateway handed out
+// unmodified while alg translation was on (DNSOpts.NOALG).
+func (t *dnsgateway) isDirectLocked(ip netip.Addr) bool {
+	_, ok := t.direct[ip.Unmap()]
+	return ok
 }
 
 func (t *dnsgateway) translate(tr, fix bool) {
@@ -1413,14 +1424,17 @@ func (t *dnsgateway) querySecondary(t2 Transport, uid, fid, network string, msg 
 
 // Implements Gateway
 // preset may be nil; network for t1, snetwork for t2.
-func (t *dnsgateway) q(t1, t2 Transport, preset []netip.Addr, origin, network, snetwork, uid string, q *dns.Msg, smm *x.DNSSummary) (ogmsg *dns.Msg, outmsg *dns.Msg, outerr error) {
+func (t *dnsgateway) q(t1, t2 Transport, preset []netip.Addr, origin, network, snetwork, uid string, noalg bool, q *dns.Msg, smm *x.DNSSummary) (ogmsg *dns.Msg, outmsg *dns.Msg, outerr error) {
 	var ansin *dns.Msg // answer got from transports
 	var err error
 
 	fromtun := origin == x.OriginTunnel        // from tun? not an internal query
 	uidself := uid == protect.MyUid            // us?
 	usepreset := len(preset) > 0               // preset may be nil
-	mod := !uidself && fromtun && t.mod.Load() // allow alg?
+	// noalg: the client asked for this query's real addresses (DNSOpts.NOALG), for an
+	// app that compares the address it resolved with one a peer names by itself (a sip
+	// record-route). The answer is registered all the same, as when mod is off.
+	mod := !uidself && fromtun && t.mod.Load() && !noalg // allow alg?
 	discarduid := !t.split.Load()              // do not split tunnel?
 	hasblock := isAnyBlockAll(idstr(t1), idstr(t2))
 	hasfixed := isAnyFixed(idstr(t1))         // fixed transport?
@@ -1727,6 +1741,15 @@ func (t *dnsgateway) q(t1, t2 Transport, preset []netip.Addr, origin, network, s
 	// always register algips, even if mod is false, to maintain a hot cache.
 	// if client enables mod later, algips will be instantly available.
 	algok := t.registerLocked(qname, tidToReg, uid /* not oguid */, smm.FID, algip4, algip6, realip, ansttl, targets, secres)
+
+	if noalg && !usefixed && t.mod.Load() {
+		for _, ip := range realip {
+			if ip.IsValid() && !ip.IsUnspecified() {
+				t.direct[ip.Unmap()] = struct{}{}
+			}
+		}
+		log.I("alg: q: noalg: real ips kept for %s[%s] %s: %v", qname, oguid, smm.FID, realip)
+	}
 
 	if mod { // if mod is set, send modified answer and summary
 		withAlgSummary(smm, algip4, algip6)
@@ -2148,7 +2171,8 @@ func (t *dnsgateway) X(maybeAlg netip.Addr, uid string, tids ...string) (ips []n
 		uid = core.UNKNOWN_UID_STR
 	}
 	// stale IPs are okay iff !mod; as then maybeAlg itself is a realip
-	usestale := !t.mod.Load()
+	// (and so it is when it was handed out unmodified; see t.direct)
+	usestale := !t.mod.Load() || t.isDirectLocked(maybeAlg)
 	return t.xLocked(maybeAlg, usestale, uid, tids...) // ips may be 0 len
 }
 
@@ -2162,7 +2186,8 @@ func (t *dnsgateway) PTR(maybeAlg netip.Addr, uid, tid string, force bool) (doma
 
 	// do not use t.ptr (realip -> ans) in mod (alg) mode, unless forced;
 	// as t.nat (algip -> ans) is a more accurate translation.
-	useptr := !t.mod.Load() || force
+	// a real ip handed out unmodified (t.direct) has no nat entry: t.ptr is all there is.
+	useptr := !t.mod.Load() || force || t.isDirectLocked(maybeAlg)
 	d := t.ptrLocked(maybeAlg, uid, tid, useptr, false /*stale*/)
 	if len(d) > 0 {
 		domains = strings.Join(d, ",")

@@ -134,6 +134,10 @@ type DNSOpts struct {
 	// non-blocking resolver (like one.one.one.one or dns.google)
 	// will bypass both on-device & upstream blocklists.
 	NOBLOCK bool
+	// If set, an A/AAAA answer for this query is returned with its real addresses
+	// even while alg translation is on. The gateway still records the answer, and
+	// remembers the addresses so that a flow to one of them is tied to this name.
+	NOALG bool
 }
 
 func (o *DNSOpts) Copy() *DNSOpts {
@@ -146,6 +150,7 @@ func (o *DNSOpts) Copy() *DNSOpts {
 		TIDCSV:    o.TIDCSV,
 		TIDSECCSV: o.TIDSECCSV,
 		NOBLOCK:   o.NOBLOCK,
+		NOALG:     o.NOALG,
 	}
 }
 

@@ -821,7 +821,8 @@ runagain:
 	snetid := xdns.NetAndProxyID(NetTypeUDP, spids)
 
 	// with t2 as the secondary transport, which could be nil
-	nonalg, ans1, err = r.gateway.q(t, t2, presetIPs, who, netid, snetid, uid, msg, smm)
+	noalg := pref != nil && pref.NOALG // the client wants real addresses for this query
+	nonalg, ans1, err = r.gateway.q(t, t2, presetIPs, who, netid, snetid, uid, noalg, msg, smm)
 
 	if smm.Latency <= 0 {
 		smm.Latency = time.Since(starttime).Seconds()
